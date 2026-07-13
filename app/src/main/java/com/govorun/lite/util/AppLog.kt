@@ -26,7 +26,14 @@ import java.util.Locale
 object AppLog {
 
     private const val FILE_NAME = "app_log.txt"
-    private const val MAX_LINES = 500
+    // Raised from 500 while diagnosing the foldable cover-screen bubble bug:
+    // the service is very chatty (windows-changed events on notificationTimeout
+    // 100ms, per-show "Service: bubbleShow=..." lines), so a fold/unfold's
+    // ~15 diagnostic lines would be trimmed out of a 500-line window within
+    // seconds of normal use — lost exactly when we go to read them. 5000 gives
+    // a comfortable margin to capture a fold cycle. Restore to 500 once the
+    // cover-screen investigation is closed.
+    private const val MAX_LINES = 5000
 
     private val timeFormat = SimpleDateFormat("MM-dd HH:mm:ss", Locale.US)
 

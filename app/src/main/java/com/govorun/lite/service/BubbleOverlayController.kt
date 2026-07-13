@@ -9,7 +9,6 @@ import android.os.Handler
 import android.os.Looper
 import android.util.DisplayMetrics
 import android.util.Log
-import android.view.Display
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -85,16 +84,26 @@ class BubbleOverlayController(
     private fun logDisplayDiagnostics(where: String) {
         AppLog.log(service, "--- DISPLAY DIAG [$where] ---")
 
-        // (2) On which display is the service's own context right now?
-        val serviceDisplayId = try {
-            service.display?.displayId
-        } catch (e: Exception) {
-            AppLog.log(service, "service.display threw: ${e.javaClass.simpleName}: ${e.message}")
-            null
-        }
-        AppLog.log(service, "service.display.displayId = $serviceDisplayId")
+        // (2) Which display is OUR WindowManager bound to? This is the crux of
+        // the investigation. We deliberately do NOT use service.display: an
+        // AccessibilityService is a non-visual Context, so Context.getDisplay()
+        // throws UnsupportedOperationException on it (targetSdk 35, no legacy
+        // leniency) and would just log null. The WindowManager, by contrast,
+        // carries the display it was created for — which IS the overlay's
+        // target display, exactly what we need to know.
+        @Suppress("DEPRECATION")
+        val wmDisplay = windowManager.defaultDisplay
+        AppLog.log(
+            service,
+            "windowManager.defaultDisplay id=${wmDisplay?.displayId} name='${wmDisplay?.name}'"
+        )
 
-        // (1) Enumerate every display the system currently exposes.
+        // (1) Enumerate every display the system currently exposes. The count
+        // is the key A/B discriminator: folded reporting 2 displays means the
+        // cover screen exists and the overlay likely went to the wrong one
+        // (fixable in-app); folded reporting only 1 means the cover screen was
+        // never handed to the app at all (OEM decision, not fixable here).
+        // Display.state legend: 1=OFF 2=ON 3=DOZE 4=DOZE_SUSPEND 6=ON_SUSPEND.
         try {
             val dm = service.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
             val displays = dm.displays
@@ -114,19 +123,20 @@ class BubbleOverlayController(
             AppLog.log(service, "DisplayManager enumeration threw: ${e.javaClass.simpleName}: ${e.message}")
         }
 
-        // (4) Current bubble y and the height of the display the service is on.
+        // (4) Current bubble y vs the height of the WindowManager's display —
+        // catches the secondary failure mode where the overlay lands on the
+        // right display but params.y is off-screen for its height.
         val activeHeight = try {
-            val display: Display? = service.display
-            if (display != null) {
+            if (wmDisplay != null) {
                 val metrics = DisplayMetrics()
                 @Suppress("DEPRECATION")
-                display.getRealMetrics(metrics)
+                wmDisplay.getRealMetrics(metrics)
                 metrics.heightPixels
             } else null
         } catch (_: Exception) {
             null
         }
-        AppLog.log(service, "bubbleParams.y = ${bubbleParams?.y}  activeDisplayHeight = $activeHeight")
+        AppLog.log(service, "bubbleParams.y = ${bubbleParams?.y}  wmDisplayHeight = $activeHeight")
     }
 
     /** Build the LayoutParams (once) and attach the bubble. */
@@ -312,6 +322,21 @@ class BubbleOverlayController(
             // DIAGNOSTIC-ONLY (cover-screen bubble bug). Confirms addView
             // returned without throwing and records the params.y it attached at.
             AppLog.log(service, "addView OK  params.y=${params.y} gravity=${params.gravity}")
+            // The direct answer to "which display did the bubble actually land
+            // on". A View — unlike the Service — is display-associated, but
+            // getDisplay() is null until the attach completes, so we read it on
+            // the next frame via post{}.
+            fresh.post {
+                val d = fresh.display
+                val m = DisplayMetrics()
+                @Suppress("DEPRECATION")
+                d?.getRealMetrics(m)
+                AppLog.log(
+                    service,
+                    "ATTACHED ON display id=${d?.displayId} name='${d?.name}' " +
+                        "real=${m.widthPixels}x${m.heightPixels}  params.y=${params.y}"
+                )
+            }
         } catch (e: Exception) {
             Log.e(TAG, "Failed to add bubble view", e)
             AppLog.log(service, "addView FAILED: ${e.javaClass.simpleName}: ${e.message}")
