@@ -4,8 +4,10 @@ import android.accessibilityservice.AccessibilityService
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.PixelFormat
+import android.hardware.display.DisplayManager
 import android.os.Handler
 import android.os.Looper
+import android.util.DisplayMetrics
 import android.util.Log
 import android.view.Gravity
 import android.view.MotionEvent
@@ -13,8 +15,10 @@ import android.view.View
 import android.view.WindowManager
 import androidx.appcompat.view.ContextThemeWrapper
 import com.google.android.material.color.DynamicColors
+import com.govorun.lite.BuildConfig
 import com.govorun.lite.R
 import com.govorun.lite.overlay.BubbleView
+import com.govorun.lite.util.AppLog
 import com.govorun.lite.util.Prefs
 
 /**
@@ -70,8 +74,135 @@ class BubbleOverlayController(
     private var bubbleView: BubbleView? = null
     private var bubbleParams: WindowManager.LayoutParams? = null
 
+    // DIAGNOSTIC-ONLY (cover-screen bubble bug). Folding a Razr can route the
+    // UI to a different Display WITHOUT delivering onConfigurationChanged to
+    // this AccessibilityService — the service's own context may stay on the
+    // main display, so its configuration never changes. rebuild() would then
+    // never fire while folded and we'd miss the folded-state DisplayManager
+    // enumeration, which is the whole A/B discriminator (1 display vs 2).
+    // A DisplayManager.DisplayListener fires on the display transition itself,
+    // so the snapshot is captured regardless of whether a config change
+    // arrives. Registered only in debug builds (see create()/destroy()).
+    private val diagDisplayManager by lazy {
+        service.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+    }
+    private val diagDisplayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) =
+            logDisplayDiagnostics("displayAdded:$displayId")
+        override fun onDisplayRemoved(displayId: Int) =
+            logDisplayDiagnostics("displayRemoved:$displayId")
+        override fun onDisplayChanged(displayId: Int) =
+            logDisplayDiagnostics("displayChanged:$displayId")
+    }
+
+    // Signature of the last display snapshot we actually printed. Used to
+    // suppress duplicate blocks (see MAJOR-3 note in logDisplayDiagnostics).
+    private var lastDisplaySignature: String? = null
+
+    /**
+     * DIAGNOSTIC-ONLY (cover-screen bubble bug on foldables). Dumps the
+     * multi-display state at the moment the overlay is (re)built so we can
+     * see whether the AccessibilityService context reports a different
+     * displayId when the device is folded (cover screen) vs unfolded
+     * (main screen). Writes to AppLog (debug builds only). Remove once the
+     * cover-screen display routing is understood/fixed.
+     */
+    private fun logDisplayDiagnostics(where: String) {
+        // Release does no work at all: AppLog is already a no-op there, but the
+        // enumeration below (getSystemService, dm.displays, getRealMetrics per
+        // display, string building) would otherwise run for nothing on every
+        // create/rebuild/applySize. Bail before touching any of it.
+        if (!BuildConfig.DEBUG) return
+
+        // (2) Which display is OUR WindowManager bound to? This is the crux of
+        // the investigation. We deliberately do NOT use service.display: an
+        // AccessibilityService is a non-visual Context, so Context.getDisplay()
+        // throws UnsupportedOperationException on it (targetSdk 35, no legacy
+        // leniency) and would just log null. The WindowManager, by contrast,
+        // carries the display it was created for — which IS the overlay's
+        // target display, exactly what we need to know.
+        @Suppress("DEPRECATION")
+        val wmDisplay = windowManager.defaultDisplay
+
+        // (1) Enumerate every display the system currently exposes — ONCE,
+        // building both the printable lines and a dedup signature. The count
+        // is the key A/B discriminator: folded reporting 2 displays means the
+        // cover screen exists and the overlay likely went to the wrong one
+        // (fixable in-app); folded reporting only 1 means the cover screen was
+        // never handed to the app at all (OEM decision, not fixable here).
+        // Display.state legend: 1=OFF 2=ON 3=DOZE 4=DOZE_SUSPEND 6=ON_SUSPEND.
+        val enumLines = ArrayList<String>()
+        // Signature includes the WM's display id + each display's id, state and
+        // real size — the materially relevant bits. wmDisplay id is in there so
+        // a WM rebinding to the cover display (identical display *set*) isn't
+        // wrongly suppressed.
+        val sig = StringBuilder("wm=${wmDisplay?.displayId};")
+        var count = -1
+        try {
+            val displays = diagDisplayManager.displays
+            count = displays.size
+            for (d in displays) {
+                val metrics = DisplayMetrics()
+                @Suppress("DEPRECATION")
+                d.getRealMetrics(metrics)
+                sig.append("${d.displayId}:${d.state}:${metrics.widthPixels}x${metrics.heightPixels};")
+                enumLines.add(
+                    "  id=${d.displayId} name='${d.name}' state=${d.state} " +
+                        "real=${metrics.widthPixels}x${metrics.heightPixels} " +
+                        "density=${metrics.densityDpi}"
+                )
+            }
+        } catch (e: Exception) {
+            sig.append("err:${e.javaClass.simpleName};")
+            enumLines.add("DisplayManager enumeration threw: ${e.javaClass.simpleName}: ${e.message}")
+        }
+
+        // MAJOR-3: suppress a snapshot whose display state is unchanged from the
+        // last one we printed. onDisplayChanged fires on refresh-rate /
+        // brightness / HDR / rotation changes too — and Razr 60 has adaptive
+        // refresh, so those arrive in bursts. Reprinting the full ~8-line block
+        // each time would flood the very 5000-line window we raised the cap for
+        // and put the trim IO back on the main thread. Only print on a genuine
+        // change of the display state.
+        val signature = sig.toString()
+        if (signature == lastDisplaySignature) return
+        lastDisplaySignature = signature
+
+        AppLog.log(service, "--- DISPLAY DIAG [$where] ---")
+        AppLog.log(
+            service,
+            "windowManager.defaultDisplay id=${wmDisplay?.displayId} name='${wmDisplay?.name}'"
+        )
+        if (count >= 0) AppLog.log(service, "DisplayManager reports $count display(s):")
+        enumLines.forEach { AppLog.log(service, it) }
+
+        // (4) Current bubble y vs the height of the WindowManager's display —
+        // catches the secondary failure mode where the overlay lands on the
+        // right display but params.y is off-screen for its height.
+        val activeHeight = try {
+            if (wmDisplay != null) {
+                val metrics = DisplayMetrics()
+                @Suppress("DEPRECATION")
+                wmDisplay.getRealMetrics(metrics)
+                metrics.heightPixels
+            } else null
+        } catch (_: Exception) {
+            null
+        }
+        AppLog.log(service, "bubbleParams.y = ${bubbleParams?.y}  wmDisplayHeight = $activeHeight")
+    }
+
     /** Build the LayoutParams (once) and attach the bubble. */
     fun create(initiallyVisible: Boolean) {
+        // DIAGNOSTIC-ONLY: watch display transitions directly (see field decl).
+        if (BuildConfig.DEBUG) {
+            try {
+                diagDisplayManager.registerDisplayListener(
+                    diagDisplayListener, Handler(Looper.getMainLooper())
+                )
+            } catch (_: Exception) {}
+        }
+        logDisplayDiagnostics("create")
         if (bubbleParams == null) {
             bubbleParams = WindowManager.LayoutParams(
                 WindowManager.LayoutParams.WRAP_CONTENT,
@@ -106,6 +237,10 @@ class BubbleOverlayController(
 
     /** Tear down the overlay; called from service onDestroy. */
     fun destroy() {
+        // DIAGNOSTIC-ONLY: stop watching display transitions.
+        if (BuildConfig.DEBUG) {
+            try { diagDisplayManager.unregisterDisplayListener(diagDisplayListener) } catch (_: Exception) {}
+        }
         bubbleView?.let { v ->
             try { windowManager.removeView(v) } catch (_: Exception) {}
         }
@@ -116,6 +251,7 @@ class BubbleOverlayController(
      *  Settings changes that affect view sizing, and on configuration
      *  changes (wallpaper colour) where DynamicColors needs re-wrapping. */
     fun rebuild(initiallyVisible: Boolean) {
+        logDisplayDiagnostics("rebuild")
         attachFreshBubble(initiallyVisible)
     }
 
@@ -192,6 +328,9 @@ class BubbleOverlayController(
     /** Size affects onMeasure, so rebuild the bubble (cheaper than
      *  trying to in-place re-layout an overlay with running animators). */
     fun applySize(initiallyVisible: Boolean) {
+        // DIAGNOSTIC-ONLY: header so this path's addView/ATTACHED lines aren't
+        // orphaned in the log without a section marker.
+        logDisplayDiagnostics("applySize")
         attachFreshBubble(initiallyVisible)
     }
 
@@ -246,8 +385,37 @@ class BubbleOverlayController(
             // extra layer was redundant work.
         }
         installTouchListener(fresh, params)
-        try { windowManager.addView(fresh, params) } catch (e: Exception) {
+        try {
+            windowManager.addView(fresh, params)
+            // DIAGNOSTIC-ONLY (cover-screen bubble bug). Confirms addView
+            // returned without throwing and records the params.y it attached at.
+            AppLog.log(service, "addView OK  params.y=${params.y} gravity=${params.gravity}")
+            // The direct answer to "which display did the bubble actually land
+            // on". A View — unlike the Service — is display-associated, but
+            // getDisplay() is null until the attach completes, so we read it on
+            // the next frame via post{}.
+            fresh.post {
+                // Disambiguate a null display below: if a later rebuild()/
+                // destroy() already replaced or removed this view before this
+                // frame callback ran, getDisplay() returns null because the view
+                // is detached — NOT because there is no display. Say which.
+                if (fresh !== bubbleView || !fresh.isAttachedToWindow) {
+                    AppLog.log(service, "ATTACHED snapshot skipped: view detached/replaced before frame")
+                    return@post
+                }
+                val d = fresh.display
+                val m = DisplayMetrics()
+                @Suppress("DEPRECATION")
+                d?.getRealMetrics(m)
+                AppLog.log(
+                    service,
+                    "ATTACHED ON display id=${d?.displayId} name='${d?.name}' " +
+                        "real=${m.widthPixels}x${m.heightPixels}  params.y=${params.y}"
+                )
+            }
+        } catch (e: Exception) {
             Log.e(TAG, "Failed to add bubble view", e)
+            AppLog.log(service, "addView FAILED: ${e.javaClass.simpleName}: ${e.message}")
         }
         bubbleView = fresh
     }
