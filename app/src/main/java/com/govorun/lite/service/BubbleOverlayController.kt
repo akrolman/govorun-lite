@@ -15,6 +15,7 @@ import android.view.View
 import android.view.WindowManager
 import androidx.appcompat.view.ContextThemeWrapper
 import com.google.android.material.color.DynamicColors
+import com.govorun.lite.BuildConfig
 import com.govorun.lite.R
 import com.govorun.lite.overlay.BubbleView
 import com.govorun.lite.util.AppLog
@@ -72,6 +73,27 @@ class BubbleOverlayController(
         service.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private var bubbleView: BubbleView? = null
     private var bubbleParams: WindowManager.LayoutParams? = null
+
+    // DIAGNOSTIC-ONLY (cover-screen bubble bug). Folding a Razr can route the
+    // UI to a different Display WITHOUT delivering onConfigurationChanged to
+    // this AccessibilityService — the service's own context may stay on the
+    // main display, so its configuration never changes. rebuild() would then
+    // never fire while folded and we'd miss the folded-state DisplayManager
+    // enumeration, which is the whole A/B discriminator (1 display vs 2).
+    // A DisplayManager.DisplayListener fires on the display transition itself,
+    // so the snapshot is captured regardless of whether a config change
+    // arrives. Registered only in debug builds (see create()/destroy()).
+    private val diagDisplayManager by lazy {
+        service.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+    }
+    private val diagDisplayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) =
+            logDisplayDiagnostics("displayAdded:$displayId")
+        override fun onDisplayRemoved(displayId: Int) =
+            logDisplayDiagnostics("displayRemoved:$displayId")
+        override fun onDisplayChanged(displayId: Int) =
+            logDisplayDiagnostics("displayChanged:$displayId")
+    }
 
     /**
      * DIAGNOSTIC-ONLY (cover-screen bubble bug on foldables). Dumps the
@@ -141,6 +163,14 @@ class BubbleOverlayController(
 
     /** Build the LayoutParams (once) and attach the bubble. */
     fun create(initiallyVisible: Boolean) {
+        // DIAGNOSTIC-ONLY: watch display transitions directly (see field decl).
+        if (BuildConfig.DEBUG) {
+            try {
+                diagDisplayManager.registerDisplayListener(
+                    diagDisplayListener, Handler(Looper.getMainLooper())
+                )
+            } catch (_: Exception) {}
+        }
         logDisplayDiagnostics("create")
         if (bubbleParams == null) {
             bubbleParams = WindowManager.LayoutParams(
@@ -176,6 +206,10 @@ class BubbleOverlayController(
 
     /** Tear down the overlay; called from service onDestroy. */
     fun destroy() {
+        // DIAGNOSTIC-ONLY: stop watching display transitions.
+        if (BuildConfig.DEBUG) {
+            try { diagDisplayManager.unregisterDisplayListener(diagDisplayListener) } catch (_: Exception) {}
+        }
         bubbleView?.let { v ->
             try { windowManager.removeView(v) } catch (_: Exception) {}
         }
@@ -263,6 +297,9 @@ class BubbleOverlayController(
     /** Size affects onMeasure, so rebuild the bubble (cheaper than
      *  trying to in-place re-layout an overlay with running animators). */
     fun applySize(initiallyVisible: Boolean) {
+        // DIAGNOSTIC-ONLY: header so this path's addView/ATTACHED lines aren't
+        // orphaned in the log without a section marker.
+        logDisplayDiagnostics("applySize")
         attachFreshBubble(initiallyVisible)
     }
 
@@ -327,6 +364,14 @@ class BubbleOverlayController(
             // getDisplay() is null until the attach completes, so we read it on
             // the next frame via post{}.
             fresh.post {
+                // Disambiguate a null display below: if a later rebuild()/
+                // destroy() already replaced or removed this view before this
+                // frame callback ran, getDisplay() returns null because the view
+                // is detached — NOT because there is no display. Say which.
+                if (fresh !== bubbleView || !fresh.isAttachedToWindow) {
+                    AppLog.log(service, "ATTACHED snapshot skipped: view detached/replaced before frame")
+                    return@post
+                }
                 val d = fresh.display
                 val m = DisplayMetrics()
                 @Suppress("DEPRECATION")

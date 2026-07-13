@@ -34,6 +34,16 @@ object AppLog {
     // a comfortable margin to capture a fold cycle. Restore to 500 once the
     // cover-screen investigation is closed.
     private const val MAX_LINES = 5000
+    // Trim is O(file) — it reads every line. We must NOT pay that on every
+    // append: at MAX_LINES=5000 that would be a ~400 KB read per log line on
+    // the main thread, and the service logs on each 100 ms window-change event
+    // (a burst precisely when the device folds — the diagnostic would distort
+    // what it measures). Instead we trim only once the file grows past this
+    // byte budget, gated by a cheap length() stat. The line cap is therefore
+    // approximate — the file may briefly exceed MAX_LINES between trims — which
+    // is fine for a diagnostic journal. Sized above MAX_LINES's nominal
+    // footprint (~5000 lines × ~80 B ≈ 400 KB) so trims stay infrequent.
+    private const val TRIM_TRIGGER_BYTES = 1_000_000L
 
     private val timeFormat = SimpleDateFormat("MM-dd HH:mm:ss", Locale.US)
 
@@ -43,7 +53,9 @@ object AppLog {
             val file = File(ctx.filesDir, FILE_NAME)
             val line = "${timeFormat.format(Date())}  $message\n"
             file.appendText(line)
-            trimIfNeeded(file)
+            // length() is a stat, not a read — keeps the per-line cost O(1).
+            // The expensive full-file trim runs only when the budget is passed.
+            if (file.length() > TRIM_TRIGGER_BYTES) trimIfNeeded(file)
         } catch (_: Exception) {
         }
     }
