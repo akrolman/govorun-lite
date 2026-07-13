@@ -489,6 +489,15 @@ class LiteAccessibilityService : AccessibilityService() {
 
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
         super.onConfigurationChanged(newConfig)
+        // DIAGNOSTIC-ONLY (cover-screen bubble bug on foldables). Fold/unfold
+        // arrives here as a configuration change; log the new dimensions and
+        // orientation so log entries can be correlated with the fold state.
+        AppLog.log(
+            this,
+            "onConfigurationChanged: ${newConfig.screenWidthDp}x${newConfig.screenHeightDp}dp " +
+                "smallest=${newConfig.smallestScreenWidthDp}dp orientation=${newConfig.orientation} " +
+                "density=${newConfig.densityDpi}"
+        )
         // Wallpaper colour changes arrive here on API 31+. Rebuild the bubble
         // with a fresh DC-wrapped context so the new accent takes effect
         // without the user having to toggle the service.

@@ -4,9 +4,12 @@ import android.accessibilityservice.AccessibilityService
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.PixelFormat
+import android.hardware.display.DisplayManager
 import android.os.Handler
 import android.os.Looper
+import android.util.DisplayMetrics
 import android.util.Log
+import android.view.Display
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -15,6 +18,7 @@ import androidx.appcompat.view.ContextThemeWrapper
 import com.google.android.material.color.DynamicColors
 import com.govorun.lite.R
 import com.govorun.lite.overlay.BubbleView
+import com.govorun.lite.util.AppLog
 import com.govorun.lite.util.Prefs
 
 /**
@@ -70,8 +74,64 @@ class BubbleOverlayController(
     private var bubbleView: BubbleView? = null
     private var bubbleParams: WindowManager.LayoutParams? = null
 
+    /**
+     * DIAGNOSTIC-ONLY (cover-screen bubble bug on foldables). Dumps the
+     * multi-display state at the moment the overlay is (re)built so we can
+     * see whether the AccessibilityService context reports a different
+     * displayId when the device is folded (cover screen) vs unfolded
+     * (main screen). Writes to AppLog (debug builds only). Remove once the
+     * cover-screen display routing is understood/fixed.
+     */
+    private fun logDisplayDiagnostics(where: String) {
+        AppLog.log(service, "--- DISPLAY DIAG [$where] ---")
+
+        // (2) On which display is the service's own context right now?
+        val serviceDisplayId = try {
+            service.display?.displayId
+        } catch (e: Exception) {
+            AppLog.log(service, "service.display threw: ${e.javaClass.simpleName}: ${e.message}")
+            null
+        }
+        AppLog.log(service, "service.display.displayId = $serviceDisplayId")
+
+        // (1) Enumerate every display the system currently exposes.
+        try {
+            val dm = service.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+            val displays = dm.displays
+            AppLog.log(service, "DisplayManager reports ${displays.size} display(s):")
+            for (d in displays) {
+                val metrics = DisplayMetrics()
+                @Suppress("DEPRECATION")
+                d.getRealMetrics(metrics)
+                AppLog.log(
+                    service,
+                    "  id=${d.displayId} name='${d.name}' state=${d.state} " +
+                        "real=${metrics.widthPixels}x${metrics.heightPixels} " +
+                        "density=${metrics.densityDpi}"
+                )
+            }
+        } catch (e: Exception) {
+            AppLog.log(service, "DisplayManager enumeration threw: ${e.javaClass.simpleName}: ${e.message}")
+        }
+
+        // (4) Current bubble y and the height of the display the service is on.
+        val activeHeight = try {
+            val display: Display? = service.display
+            if (display != null) {
+                val metrics = DisplayMetrics()
+                @Suppress("DEPRECATION")
+                display.getRealMetrics(metrics)
+                metrics.heightPixels
+            } else null
+        } catch (_: Exception) {
+            null
+        }
+        AppLog.log(service, "bubbleParams.y = ${bubbleParams?.y}  activeDisplayHeight = $activeHeight")
+    }
+
     /** Build the LayoutParams (once) and attach the bubble. */
     fun create(initiallyVisible: Boolean) {
+        logDisplayDiagnostics("create")
         if (bubbleParams == null) {
             bubbleParams = WindowManager.LayoutParams(
                 WindowManager.LayoutParams.WRAP_CONTENT,
@@ -116,6 +176,7 @@ class BubbleOverlayController(
      *  Settings changes that affect view sizing, and on configuration
      *  changes (wallpaper colour) where DynamicColors needs re-wrapping. */
     fun rebuild(initiallyVisible: Boolean) {
+        logDisplayDiagnostics("rebuild")
         attachFreshBubble(initiallyVisible)
     }
 
@@ -246,8 +307,14 @@ class BubbleOverlayController(
             // extra layer was redundant work.
         }
         installTouchListener(fresh, params)
-        try { windowManager.addView(fresh, params) } catch (e: Exception) {
+        try {
+            windowManager.addView(fresh, params)
+            // DIAGNOSTIC-ONLY (cover-screen bubble bug). Confirms addView
+            // returned without throwing and records the params.y it attached at.
+            AppLog.log(service, "addView OK  params.y=${params.y} gravity=${params.gravity}")
+        } catch (e: Exception) {
             Log.e(TAG, "Failed to add bubble view", e)
+            AppLog.log(service, "addView FAILED: ${e.javaClass.simpleName}: ${e.message}")
         }
         bubbleView = fresh
     }
