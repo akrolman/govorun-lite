@@ -95,6 +95,10 @@ class BubbleOverlayController(
             logDisplayDiagnostics("displayChanged:$displayId")
     }
 
+    // Signature of the last display snapshot we actually printed. Used to
+    // suppress duplicate blocks (see MAJOR-3 note in logDisplayDiagnostics).
+    private var lastDisplaySignature: String? = null
+
     /**
      * DIAGNOSTIC-ONLY (cover-screen bubble bug on foldables). Dumps the
      * multi-display state at the moment the overlay is (re)built so we can
@@ -104,7 +108,11 @@ class BubbleOverlayController(
      * cover-screen display routing is understood/fixed.
      */
     private fun logDisplayDiagnostics(where: String) {
-        AppLog.log(service, "--- DISPLAY DIAG [$where] ---")
+        // Release does no work at all: AppLog is already a no-op there, but the
+        // enumeration below (getSystemService, dm.displays, getRealMetrics per
+        // display, string building) would otherwise run for nothing on every
+        // create/rebuild/applySize. Bail before touching any of it.
+        if (!BuildConfig.DEBUG) return
 
         // (2) Which display is OUR WindowManager bound to? This is the crux of
         // the investigation. We deliberately do NOT use service.display: an
@@ -115,35 +123,58 @@ class BubbleOverlayController(
         // target display, exactly what we need to know.
         @Suppress("DEPRECATION")
         val wmDisplay = windowManager.defaultDisplay
-        AppLog.log(
-            service,
-            "windowManager.defaultDisplay id=${wmDisplay?.displayId} name='${wmDisplay?.name}'"
-        )
 
-        // (1) Enumerate every display the system currently exposes. The count
+        // (1) Enumerate every display the system currently exposes — ONCE,
+        // building both the printable lines and a dedup signature. The count
         // is the key A/B discriminator: folded reporting 2 displays means the
         // cover screen exists and the overlay likely went to the wrong one
         // (fixable in-app); folded reporting only 1 means the cover screen was
         // never handed to the app at all (OEM decision, not fixable here).
         // Display.state legend: 1=OFF 2=ON 3=DOZE 4=DOZE_SUSPEND 6=ON_SUSPEND.
+        val enumLines = ArrayList<String>()
+        // Signature includes the WM's display id + each display's id, state and
+        // real size — the materially relevant bits. wmDisplay id is in there so
+        // a WM rebinding to the cover display (identical display *set*) isn't
+        // wrongly suppressed.
+        val sig = StringBuilder("wm=${wmDisplay?.displayId};")
+        var count = -1
         try {
-            val dm = service.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
-            val displays = dm.displays
-            AppLog.log(service, "DisplayManager reports ${displays.size} display(s):")
+            val displays = diagDisplayManager.displays
+            count = displays.size
             for (d in displays) {
                 val metrics = DisplayMetrics()
                 @Suppress("DEPRECATION")
                 d.getRealMetrics(metrics)
-                AppLog.log(
-                    service,
+                sig.append("${d.displayId}:${d.state}:${metrics.widthPixels}x${metrics.heightPixels};")
+                enumLines.add(
                     "  id=${d.displayId} name='${d.name}' state=${d.state} " +
                         "real=${metrics.widthPixels}x${metrics.heightPixels} " +
                         "density=${metrics.densityDpi}"
                 )
             }
         } catch (e: Exception) {
-            AppLog.log(service, "DisplayManager enumeration threw: ${e.javaClass.simpleName}: ${e.message}")
+            sig.append("err:${e.javaClass.simpleName};")
+            enumLines.add("DisplayManager enumeration threw: ${e.javaClass.simpleName}: ${e.message}")
         }
+
+        // MAJOR-3: suppress a snapshot whose display state is unchanged from the
+        // last one we printed. onDisplayChanged fires on refresh-rate /
+        // brightness / HDR / rotation changes too — and Razr 60 has adaptive
+        // refresh, so those arrive in bursts. Reprinting the full ~8-line block
+        // each time would flood the very 5000-line window we raised the cap for
+        // and put the trim IO back on the main thread. Only print on a genuine
+        // change of the display state.
+        val signature = sig.toString()
+        if (signature == lastDisplaySignature) return
+        lastDisplaySignature = signature
+
+        AppLog.log(service, "--- DISPLAY DIAG [$where] ---")
+        AppLog.log(
+            service,
+            "windowManager.defaultDisplay id=${wmDisplay?.displayId} name='${wmDisplay?.name}'"
+        )
+        if (count >= 0) AppLog.log(service, "DisplayManager reports $count display(s):")
+        enumLines.forEach { AppLog.log(service, it) }
 
         // (4) Current bubble y vs the height of the WindowManager's display —
         // catches the secondary failure mode where the overlay lands on the
